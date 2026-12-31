@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>A worker that draws all the time is stopped by the idle garbage collection every 5 seconds</title>
+<!--
+  One file, no dependencies. An animation holds a number of small objects (as
+  a game does) and makes a little garbage with every frame. The same code
+  runs in a dedicated worker (an OffscreenCanvas) or in the page.
+
+  Expected: in the worker as in the page, no long gap between frames every 5
+  seconds. In Firefox, the worker has one about every 5 seconds.
+
+  URL options: ?where=worker|page  ?objects=0..4000000
+-->
+<style>
+  body { margin: 16px; background: #181818; color: #ddd; font: 15px/1.5 system-ui, sans-serif; }
+  canvas { display: block; width: min(960px, 100%); background: #000; }
+  #controls { display: flex; flex-wrap: wrap; gap: 6px 24px; margin: 10px 0; }
+  p { max-width: 960px; margin: 6px 0; }
+  pre { font: 13px/1.4 monospace; min-height: 12em; }
+  #error { color: #f88; white-space: pre-wrap; }
+</style>
+<p><b>Watch the bar.</b> It should move without stopping. Below is every gap between two frames of more than 30 ms, after the first 3 seconds. Keep this tab in view.</p>
+<div id="controls">
+  <label>Run the animation <select id="where"><option value="worker">in a worker</option><option value="page">in the page</option></select></label>
+  <label>Objects held <select id="objects"><option value="0">none</option><option value="300000">300,000</option><option value="1000000">1,000,000</option><option value="3000000">3,000,000</option></select></label>
+</div>
+<canvas id="canvas" width="960" height="120"></canvas>
+<pre id="log"></pre>
+<div id="error"></div>
+
+<script type="text/plain" id="animation">
+function animate(canvas, objects, report) {
+  const context = canvas.getContext('2d');
+  const held = [];
+  for (let i = 0; i < objects; i++) held.push({ i });
+  let start = 0, last = 0, sink = null;
+  const tick = (now) => {
+    start ||= now;
+    if (last && now - last > 30 && now - start > 3000) report({ at: now - start, gap: now - last });
+    last = now;
+    // A little garbage, as any animation makes.
+    for (let i = 0; i < 1000; i++) sink = { i, sink: null };
+    context.fillStyle = '#1a3860';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.fillStyle = '#d9b859';
+    context.fillRect((now * 0.3) % canvas.width, 0, 40, canvas.height);
+    requestAnimationFrame(tick);
+  };
+  tick.held = held;
+  requestAnimationFrame(tick);
+}
+</script>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const options = new URLSearchParams(location.search);
+const where = options.get('where') === 'page' ? 'page' : 'worker';
+const objects = Math.min(Math.max(Number(options.get('objects') ?? 1000000) || 0, 0), 4000000);
+$('where').value = where;
+$('objects').value = String(objects);
+const reload = () => { location.search = `?where=${$('where').value}&objects=${$('objects').value || objects}`; };
+$('where').onchange = $('objects').onchange = reload;
+const gaps = [];
+const report = ({ at, gap }) => {
+  gaps.push({ at, gap });
+  // Written only when there was a gap.
+  $('log').textContent = '   at (s)   gap (ms)   since the last (s)\n' + gaps.map((g, i) => `${(g.at / 1000).toFixed(1).padStart(9)}${g.gap.toFixed(0).padStart(11)}${i ? ((g.at - gaps[i - 1].at) / 1000).toFixed(1).padStart(21) : ''}`).slice(-20).join('\n');
+};
+const source = $('animation').textContent;
+if (where === 'page') new Function('canvas', 'objects', 'report', `${source}\nanimate(canvas, objects, report);`)($('canvas'), objects, report);
+else if (!$('canvas').transferControlToOffscreen) $('error').textContent = 'This browser cannot hand a canvas to a worker.';
+else {
+  const canvas = $('canvas').transferControlToOffscreen();
+  const worker = new Worker(URL.createObjectURL(new Blob([`${source}\nonmessage = ({ data }) => animate(data.canvas, data.objects, (g) => postMessage(g));`], { type: 'text/javascript' })));
+  worker.onerror = (e) => { $('error').textContent = `Worker error: ${e.message}`; };
+  worker.onmessage = ({ data }) => report(data);
+  worker.postMessage({ canvas, objects }, [canvas]);
+}
+</script>
+</html>
