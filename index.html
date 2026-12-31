@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Worker-drawn WebGPU canvas shows older frames while the page changes</title>
+<!--
+  One file, no dependencies. A worker draws a moving picture with WebGPU into
+  the page's canvas (transferControlToOffscreen). Over the canvas the page has
+  a text that changes with every frame drawn, or not (the first checkbox).
+
+  Expected: the picture only ever moves forward, and does not flicker.
+  Suspected Firefox bug (see bugzilla.mozilla.org 2091844): while the text
+  changes, the picture jumps back to older frames now and then.
+
+  URL options: ?change=0|1  ?load=0..100  ?rate=30|60|0 (0: every screen refresh)
+-->
+<style>
+  body { margin: 16px; background: #181818; color: #ddd; font: 15px/1.5 system-ui, sans-serif; }
+  #stage { position: relative; width: min(960px, 100%); aspect-ratio: 4 / 3; }
+  canvas { display: block; width: 100%; height: 100%; background: #000; }
+  #readout { position: absolute; left: 8px; bottom: 8px; margin: 0; padding: 4px 8px; font: 13px/1.4 monospace; background: rgba(0, 0, 0, .6); pointer-events: none; }
+  #controls { display: flex; flex-wrap: wrap; gap: 6px 24px; margin: 10px 0; }
+  label { cursor: pointer; }
+  #error { color: #f88; white-space: pre-wrap; }
+  p { max-width: 960px; margin: 6px 0; }
+</style>
+<p><b>Watch the stripes and the number.</b> They should only move forward, and not flicker. Then clear the first box and compare.</p>
+<div id="controls">
+  <label><input type="checkbox" id="change"> Change the page's text with every frame</label>
+  <label>GPU work <input type="range" id="load" min="0" max="100"></label>
+  <label>Draw <select id="rate"><option value="30">30 times a second</option><option value="60">60 times a second</option><option value="0">at every screen refresh</option></select></label>
+</div>
+<div id="stage"><canvas id="canvas"></canvas><pre id="readout">page text: not changing</pre></div>
+<p>In the picture: the frame number (top), and below it how long the GPU took over a recent frame, in ms.
+  In the page's text: the worker's latest frame number the page was sent, and the page's own count of screen refreshes.
+  If nothing flickers, raise the GPU work, but not so far that the frame number slows down.</p>
+<div id="error"></div>
+
+<script type="text/plain" id="worker">
+const SHADER = `
+struct U { frame: f32, ms: f32, load: f32, pad: f32, size: vec2f, pad2: vec2f }
+@group(0) @binding(0) var<uniform> u: U;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+}
+// The 3 x 5 pixel digits 0 to 9, the top row in the highest bits.
+const DIGITS = array<u32, 10>(0x7B6Fu, 0x2C97u, 0x73E7u, 0x73CFu, 0x5BC9u, 0x79CFu, 0x79EFu, 0x7249u, 0x7BEFu, 0x7BCFu);
+fn number(p: vec2f, value: f32, count: i32) -> bool {
+  let cell = vec2i(floor(p));
+  if (cell.x < 0 || cell.y < 0 || cell.y > 4 || cell.x >= count * 4 || cell.x % 4 == 3) { return false; }
+  var v = u32(value);
+  for (var i = cell.x / 4; i < count - 1; i++) { v /= 10u; }
+  var digits = DIGITS;
+  return ((digits[v % 10u] >> u32(14 - (cell.y * 3 + cell.x % 4))) & 1u) == 1u;
+}
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+  let p = at.xy / u.size.y;
+  // Work for the GPU, which the picture does not show.
+  var w = p.x + p.y;
+  for (var i = 0; i < i32(u.load); i++) { w = fract(sin(w * 12.9898 + f32(i)) * 43758.5453); }
+  // Stripes moving left, as when a camera pans.
+  let s = fract(p.x * 4.0 + u.frame / 40.0);
+  var c = select(vec3f(0.10, 0.22, 0.38), vec3f(0.85, 0.72, 0.35), s < 0.5);
+  if (p.y < 0.36) { c *= 0.35; }
+  if (number((p - vec2f(0.05, 0.04)) * 25.0, u.frame, 6)) { c = vec3f(1.0); }
+  if (number((p - vec2f(0.05, 0.27)) * 80.0, u.ms, 3)) { c = vec3f(0.6, 1.0, 0.6); }
+  return vec4f(c + w * 1e-6, 1.0);
+}`;
+let set = {}, error = (e) => postMessage({ error: String(e?.message ?? e) });
+onmessage = async ({ data }) => {
+  if (!data.canvas) { set = data; return; }
+  set = data.set;
+  try {
+    const canvas = data.canvas;
+    const adapter = await navigator.gpu?.requestAdapter();
+    if (!adapter) throw new Error('WebGPU is not available in this browser\'s workers.');
+    const device = await adapter.requestDevice();
+    device.addEventListener('uncapturederror', (e) => error(e.error));
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    const context = canvas.getContext('webgpu');
+    context.configure({ device, format, alphaMode: 'opaque' });
+    const module = device.createShaderModule({ code: SHADER });
+    const pipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module }, fragment: { module, targets: [{ format }] } });
+    const uniforms = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uniforms } }] });
+    let frame = 0, ms = 0, measuring = false, unfinished = 0, last = performance.now(), due = 0;
+    const draw = () => {
+      // The GPU far behind: this frame left out, so its work does not pile up.
+      if (unfinished >= 4) return;
+      frame++;
+      device.queue.writeBuffer(uniforms, 0, new Float32Array([frame, ms, set.load ** 2.7 * 0.168, 0, canvas.width, canvas.height, 0, 0]));
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store' }] });
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, group);
+      pass.draw(3);
+      pass.end();
+      device.queue.submit([encoder.finish()]);
+      unfinished++;
+      device.queue.onSubmittedWorkDone().then(() => { unfinished--; });
+      if (!measuring) {
+        measuring = true;
+        const t = performance.now();
+        device.queue.onSubmittedWorkDone().then(() => {
+          // Shown for half a second, so it can be read.
+          ms = Math.round(performance.now() - t);
+          setTimeout(() => { measuring = false; }, 500);
+        });
+      }
+      if (set.change) postMessage({ frame });
+    };
+    const tick = () => {
+      const now = performance.now();
+      due = Math.min(due + (now - last) * set.rate / 1000, 2);
+      last = now;
+      // At a set rate, a refresh with no frame due draws nothing.
+      if (!set.rate) draw();
+      else if (due >= 1) { due -= 1; draw(); }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  } catch (e) { error(e); }
+};
+</script>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const showError = (m) => { $('error').textContent = m; };
+const options = new URLSearchParams(location.search);
+$('change').checked = options.get('change') !== '0';
+$('load').value = options.get('load') ?? 25;
+$('rate').value = ['30', '0'].includes(options.get('rate')) ? options.get('rate') : '60';
+// The page's own frames (its requestAnimationFrame callbacks): counted always, shown only with the changing text.
+let pageFrame = 0;
+const count = () => { pageFrame++; requestAnimationFrame(count); };
+requestAnimationFrame(count);
+const settings = () => ({ change: $('change').checked, load: Number($('load').value), rate: Number($('rate').value) });
+if (!$('canvas').transferControlToOffscreen) showError('This browser cannot hand a canvas to a worker.');
+else {
+  const dpr = window.devicePixelRatio || 1;
+  $('canvas').width = Math.round($('canvas').clientWidth * dpr);
+  $('canvas').height = Math.round($('canvas').clientHeight * dpr);
+  const canvas = $('canvas').transferControlToOffscreen();
+  const worker = new Worker(URL.createObjectURL(new Blob([$('worker').textContent], { type: 'text/javascript' })));
+  worker.onerror = (e) => showError(`Worker error: ${e.message}`);
+  worker.onmessage = ({ data }) => {
+    if (data.error) showError(data.error);
+    // The only change the page makes while running.
+    else if ($('change').checked) $('readout').textContent = `page text\nworker frame ${data.frame}\npage frame   ${pageFrame}`;
+  };
+  worker.postMessage({ canvas, set: settings() }, [canvas]);
+  for (const id of ['change', 'load', 'rate']) {
+    $(id).addEventListener('input', () => {
+      worker.postMessage(settings());
+      if (!$('change').checked) $('readout').textContent = 'page text: not changing';
+    });
+  }
+}
+</script>
+</html>
